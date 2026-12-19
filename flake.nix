@@ -6,10 +6,19 @@
       url = "github:NixOS/nixos-hardware/master";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { nixpkgs, nixos-hardware, ... }:
+    {
+      nixpkgs,
+      nixos-hardware,
+      treefmt-nix,
+      ...
+    }:
     let
       common = [
         ./users.nix
@@ -38,8 +47,12 @@
         };
     in
     {
-      formatter.x86_64-linux = nixpkgs.legacyPackages.x86_64-linux.nixfmt-rfc-style;
-      formatter.aarch64-linux = nixpkgs.legacyPackages.aarch64-linux.nixfmt-rfc-style;
+      formatter.x86_64-linux =
+        (treefmt-nix.lib.evalModule nixpkgs.legacyPackages.x86_64-linux ./treefmt.nix)
+        .config.build.wrapper;
+      formatter.aarch64-linux =
+        (treefmt-nix.lib.evalModule nixpkgs.legacyPackages.aarch64-linux ./treefmt.nix)
+        .config.build.wrapper;
 
       nixosConfigurations = {
         x86_64-desktop = nixpkgs.lib.nixosSystem {
@@ -64,12 +77,16 @@
             })
           ];
         };
-        raspberry-pi-4 = mkPi "raspberry-pi-4" "aarch64-linux" nixos-hardware.nixosModules.raspberry-pi-4 [
-          ./examples/raspberry-pi-4.nix
-        ];
-        raspberry-pi-5 = mkPi "raspberry-pi-5" "aarch64-linux" nixos-hardware.nixosModules.raspberry-pi-5 [
-          ./examples/raspberry-pi-5.nix
-        ];
+        raspberry-pi-4 =
+          mkPi "raspberry-pi-4" "aarch64-linux" nixos-hardware.nixosModules.raspberry-pi-4
+            [
+              ./examples/raspberry-pi-4.nix
+            ];
+        raspberry-pi-5 =
+          mkPi "raspberry-pi-5" "aarch64-linux" nixos-hardware.nixosModules.raspberry-pi-5
+            [
+              ./examples/raspberry-pi-5.nix
+            ];
       };
     };
 }
