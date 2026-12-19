@@ -1,0 +1,118 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -789,6 +789,7 @@
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+     ggml_cl_buffer prealloc_adreno_xmem_const;
+     bool adreno_xmem_gemm_enabled = false;
++    bool has_qcom_xmem = false;
+ #endif
+
+     // prealloc buffers for MoE router table preprocess
+@@ -1712,6 +1713,42 @@
+     cl_context   ctx = backend_ctx->context;
+     cl_device_id dev = backend_ctx->device;
+
++    // Experimental Rusticl path: caller must verify 64-lane execution with
++    // IR3_SHADER_DEBUG=thread64. Do not pretend Qualcomm extensions exist.
++    std::string rusticl_source;
++    if (backend_ctx->device_name == "FD663" && getenv("GGML_OPENCL_RUSTICL_EXPERIMENT")) {
++        rusticl_source =
++            "#define ADRENO_GPU 1\n"
++            "#define REQD_SUBGROUP_SIZE_64\n"
++            "#define REQD_SUBGROUP_SIZE_128\n";
++        rusticl_source += program_buffer;
++        // Rusticl exposes the standard shuffle-relative builtin instead.
++        const std::string qcom_shuffle = "#define sub_group_shuffle_xor(val, mask) qcom_sub_group_shuffle_xor((val), (mask), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, 0.0f)";
++        size_t pos;
++        while ((pos = rusticl_source.find(qcom_shuffle)) != std::string::npos) {
++            rusticl_source.replace(pos, qcom_shuffle.size(),
++                "#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle_relative : enable");
++        }
++        // Qualcomm's 32-element vector is only used as two float16 accumulators
++        // in these MoE kernels. Preserve both halves and scalar lane indexing.
++        const std::string accumulator = "__private float32 reg_c = (float32)(0);";
++        if ((pos = rusticl_source.find(accumulator)) != std::string::npos) {
++            rusticl_source.replace(pos, accumulator.size(),
++                "struct { float16 lo; float16 hi; } reg_c = { (float16)(0), (float16)(0) };");
++            const char * lanes = "0123456789abcdefghijklmnopqrstuv";
++            for (int lane = 0; lane < 32; ++lane) {
++                const std::string from = std::string("reg_c.s") + lanes[lane];
++                const std::string to = std::string(lane < 16 ? "reg_c.lo.s" : "reg_c.hi.s") + lanes[lane % 16];
++                size_t start = 0;
++                while ((pos = rusticl_source.find(from, start)) != std::string::npos) {
++                    rusticl_source.replace(pos, from.size(), to);
++                    start = pos + to.size();
++                }
++            }
++        }
++        program_buffer = rusticl_source.c_str();
++    }
++
+     // Try the on-disk binary cache first. Falls through silently on miss or
+     // any failure; never blocks the build path. Disabled cache => nullptr.
+     cl_program p_cached = cl_program_cache_try_load(
+@@ -3998,8 +4035,8 @@
+     }
+
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+-    // gemm_xmem_f16_f32_os8
+-    {
++    // These kernels require Qualcomm constant/uniform-load extensions.
++    if (backend_ctx->adreno_xmem_gemm_enabled) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+         const std::string kernel_src {
+             #include "gemm_xmem_f16_f32_os8.cl.h"
+@@ -4025,7 +4062,7 @@
+
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+     // Adreno xmem SDPA
+-    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
++    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->has_qcom_xmem) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+         const std::string kernel_src {
+             #include "sdpa_xmem_f32_f16_os8.cl.h"
+@@ -9475,7 +9512,8 @@
+     GGML_ASSERT(dev_ctx->platform);
+     GGML_ASSERT(dev_ctx->device);
+
+-    if (strstr(dev_ctx->device_name.c_str(), "Adreno") ||
++    if (strstr(dev_ctx->device_name.c_str(), "FD663") ||
++        strstr(dev_ctx->device_name.c_str(), "Adreno") ||
+         strstr(dev_ctx->device_name.c_str(), "Qualcomm") ||
+         strstr(dev_ctx->device_version.c_str(), "Adreno")) {
+         dev_ctx->gpu_family = GPU_FAMILY::ADRENO;
+@@ -9527,7 +9565,8 @@
+     // If OpenCL 3.0 is supported, then check for cl_khr_subgroups, which becomes
+     // optional in OpenCL 3.0 (cl_khr_subgroup is mandatory in OpenCL 2.x)
+     if (opencl_c_version.major == 3 && strstr(ext_buffer.data(), "cl_khr_subgroups") == NULL &&
+-        strstr(ext_buffer.data(), "cl_intel_subgroups") == NULL) {
++        strstr(ext_buffer.data(), "cl_intel_subgroups") == NULL &&
++        strstr(dev_ctx->device_name.c_str(), "FD663") == NULL) {
+         GGML_LOG_WARN("ggml_opencl: device does not support subgroups (cl_khr_subgroups or cl_intel_subgroups) "
+             "(note that subgroups is an optional feature in OpenCL 3.0)\n");
+         return false;
+@@ -9677,7 +9716,11 @@
+     // This helps models with f16 attention weights, e.g., gpt-oss-20b-f16
+     {
+         const char * xmem_env = getenv("GGML_OPENCL_ADRENO_XMEM_GEMM");
++        backend_ctx->has_qcom_xmem =
++            strstr(ext_buffer.data(), "cl_qcom_subgroup_uniform_load") != nullptr &&
++            strstr(ext_buffer.data(), "cl_qcom_subgroup_constant_load") != nullptr;
+         backend_ctx->adreno_xmem_gemm_enabled = backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
++                                                backend_ctx->has_qcom_xmem &&
+                                                 (xmem_env ? atoi(xmem_env) != 0 : true);
+     }
+ #endif
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_l4_lm.cl
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_l4_lm.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_q4_k_f32_l4_lm.cl
+@@ -100,7 +100,7 @@
+                 int is = 2 * n + b;
+                 int qsi = n * 32 + (iqs % 16) * 2;
+
+-                char * scales = src0_s + ib * 12;
++                global uchar * scales = src0_s + ib * 12;
+
+                 int scidx0 = (is < 4) ? is : (is + 4);
+                 int scidx1 = (is < 4) ? is : (is - 4);
